@@ -193,15 +193,18 @@ skipUnlessSqlite('opencode provider - session discovery', () => {
     expect(sessions).toHaveLength(0)
   })
 
-  it('excludes child sessions', async () => {
+  it('includes child sessions and maps project from root session metadata', async () => {
     const dbPath = createTestDb(tmpDir)
     withTestDb(dbPath, (db) => {
-      insertSession(db, 'sess-child', { parentId: 'parent-id' })
+      insertSession(db, 'sess-root', { directory: '/home/user/root-project', title: 'Root Project' })
+      insertSession(db, 'sess-child', { parentId: 'sess-root', directory: '/tmp/child-project', title: 'Child Project' })
     })
 
     const provider = createOpenCodeProvider(tmpDir)
     const sessions = await provider.discoverSessions()
-    expect(sessions).toHaveLength(0)
+    const child = sessions.find(s => s.path === `${dbPath}:sess-child`)
+    expect(child).toBeDefined()
+    expect(child!.project).toBe('home-user-root-project')
   })
 
   it('returns empty for non-existent path', async () => {
@@ -334,7 +337,7 @@ skipUnlessSqlite('opencode provider - session parsing', () => {
     expect(call.userMessage).toBe('fix the login bug')
     expect(call.sessionId).toBe('sess-1')
     expect(call.timestamp).toBe(new Date(1700000001000).toISOString())
-    expect(call.deduplicationKey).toBe('opencode:sess-1:msg-2')
+    expect(call.deduplicationKey).toBe(`opencode:${dbPath}:msg-2`)
   })
 
   it('normalizes opencode MCP tool names for shared MCP reporting', async () => {
@@ -529,7 +532,74 @@ skipUnlessSqlite('opencode provider - session parsing', () => {
 
     expect(calls1).toHaveLength(1)
     expect(calls2).toHaveLength(0)
-    expect(seenKeys.has('opencode:sess-1:msg-1')).toBe(true)
+    expect(seenKeys.has(`opencode:${dbPath}:msg-1`)).toBe(true)
+  })
+
+  it('deduplicates mirrored parent-child assistant calls in the same lineage', async () => {
+    const dbPath = createTestDb(tmpDir)
+    withTestDb(dbPath, (db) => {
+      insertSession(db, 'sess-root', { directory: '/home/user/myproject' })
+      insertSession(db, 'sess-child', { parentId: 'sess-root', directory: '/tmp/child' })
+
+      const mirrored = {
+        role: 'assistant' as const,
+        modelID: 'gpt-5.3-codex',
+        cost: 0,
+        tokens: { input: 120, output: 80, reasoning: 0, cache: { read: 0, write: 0 } },
+      }
+
+      insertMessage(db, 'msg-root', 'sess-root', 1700000001000, mirrored)
+      insertPart(db, 'part-root', 'msg-root', 'sess-root', { type: 'text', text: 'same answer text' })
+
+      insertMessage(db, 'msg-child', 'sess-child', 1700000001000, mirrored)
+      insertPart(db, 'part-child', 'msg-child', 'sess-child', { type: 'text', text: 'same answer text' })
+    })
+
+    const provider = createOpenCodeProvider(tmpDir)
+    const sessions = await provider.discoverSessions()
+    const seen = new Set<string>()
+    const calls: ParsedProviderCall[] = []
+    for (const source of sessions) {
+      for await (const call of provider.createSessionParser(source, seen).parse()) {
+        calls.push(call)
+      }
+    }
+
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.sessionId).toBe('sess-child')
+  })
+
+  it('keeps similarly-shaped calls across different root lineages', async () => {
+    const dbPath = createTestDb(tmpDir)
+    withTestDb(dbPath, (db) => {
+      insertSession(db, 'root-a', { directory: '/home/user/project-a', title: 'A' })
+      insertSession(db, 'root-b', { directory: '/home/user/project-b', title: 'B' })
+
+      const sameShape = {
+        role: 'assistant' as const,
+        modelID: 'gpt-5.3-codex',
+        cost: 0,
+        tokens: { input: 111, output: 222, reasoning: 3, cache: { read: 0, write: 0 } },
+      }
+
+      insertMessage(db, 'msg-a', 'root-a', 1700000010000, sameShape)
+      insertPart(db, 'part-a', 'msg-a', 'root-a', { type: 'text', text: 'shared content' })
+      insertMessage(db, 'msg-b', 'root-b', 1700000010000, sameShape)
+      insertPart(db, 'part-b', 'msg-b', 'root-b', { type: 'text', text: 'shared content' })
+    })
+
+    const provider = createOpenCodeProvider(tmpDir)
+    const sessions = await provider.discoverSessions()
+    const seen = new Set<string>()
+    const calls: ParsedProviderCall[] = []
+    for (const source of sessions) {
+      for await (const call of provider.createSessionParser(source, seen).parse()) {
+        calls.push(call)
+      }
+    }
+
+    expect(calls).toHaveLength(2)
+    expect(new Set(calls.map(c => c.sessionId))).toEqual(new Set(['root-a', 'root-b']))
   })
 
   it('falls back to pre-calculated cost for unknown models', async () => {

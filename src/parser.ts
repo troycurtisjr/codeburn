@@ -1669,9 +1669,16 @@ async function parseProviderSources(
   const unchangedSources: Array<{ source: { path: string; project: string }; cached: CachedFile }> = []
   const changedSources: SourceInfo[] = []
 
+  const fingerprintPathFor = (sourcePath: string): string => {
+    if (providerName !== 'opencode') return sourcePath
+    const segments = sourcePath.split(':')
+    if (segments.length < 2) return sourcePath
+    return segments.slice(0, -1).join(':')
+  }
+
   for (const source of sources) {
     allDiscoveredFiles.add(source.path)
-    const fp = await fingerprintFile(source.path)
+    const fp = await fingerprintFile(fingerprintPathFor(source.path))
     if (!fp) continue
 
     const action = reconcileFile(fp, section.files[source.path])

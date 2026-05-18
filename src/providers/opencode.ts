@@ -25,6 +25,7 @@ type PartRow = {
 
 type SessionRow = {
   id: string
+  parent_id: string | null
   directory: Uint8Array | string
   title: Uint8Array | string
   time_created: number
@@ -111,6 +112,66 @@ function parseTimestamp(raw: number): string {
   return new Date(ms).toISOString()
 }
 
+function normalizeForKey(text: string): string {
+  return text
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160)
+}
+
+function makeMirrorDedupKey(params: {
+  dbPath: string
+  rootSessionId: string
+  model: string
+  timeCreated: number
+  input: number
+  output: number
+  reasoning: number
+  cacheRead: number
+  cacheWrite: number
+  tools: string[]
+  textParts: string[]
+}): string {
+  const timeBucket = params.timeCreated < 1e12
+    ? params.timeCreated
+    : Math.floor(params.timeCreated / 1000)
+  const textSig = normalizeForKey(params.textParts.join(' '))
+  const toolSig = params.tools.join(',')
+  return [
+    'opencode-mirror',
+    params.dbPath,
+    params.rootSessionId,
+    params.model,
+    String(timeBucket),
+    String(params.input),
+    String(params.output),
+    String(params.reasoning),
+    String(params.cacheRead),
+    String(params.cacheWrite),
+    toolSig,
+    textSig,
+  ].join(':')
+}
+
+function resolveRootSessionId(db: SqliteDatabase, sessionId: string): string {
+  let current = sessionId
+  const visited = new Set<string>()
+
+  while (!visited.has(current)) {
+    visited.add(current)
+    const rows = db.query<{ parent_id: string | null }>(
+      'SELECT parent_id FROM session WHERE id = ? LIMIT 1',
+      [current],
+    )
+    if (rows.length === 0) return sessionId
+    const parentId = rows[0]!.parent_id
+    if (!parentId) return current
+    current = parentId
+  }
+
+  return sessionId
+}
+
 type SchemaCheckResult =
   | { ok: true }
   | { ok: false; missing: string[] }
@@ -188,6 +249,8 @@ function createParser(
           return
         }
 
+        const rootSessionId = resolveRootSessionId(db, sessionId)
+
         const messages = db.query<MessageRow>(
           'SELECT id, time_created, CAST(data AS BLOB) AS data FROM message WHERE session_id = ? ORDER BY time_created ASC',
           [sessionId],
@@ -258,12 +321,34 @@ function createParser(
             .map((p) => normalizeToolName(p.tool))
             .filter(Boolean)
 
+          const textParts = msgParts
+            .filter((p) => p.type === 'text' && typeof p.text === 'string')
+            .map((p) => p.text ?? '')
+            .filter((text) => text.trim().length > 0)
+
           const bashCommands = toolParts
             .filter((p) => p.tool === 'bash' && typeof p.state?.input?.command === 'string')
             .flatMap((p) => extractBashCommands(p.state!.input!.command!))
 
-          const dedupKey = `opencode:${sessionId}:${msg.id}`
+          const dedupKey = `opencode:${dbPath}:${msg.id}`
           if (seenKeys.has(dedupKey)) continue
+
+          const mirrorKey = makeMirrorDedupKey({
+            dbPath,
+            rootSessionId,
+            model: data.modelID ?? 'unknown',
+            timeCreated: msg.time_created,
+            input: tokens.input,
+            output: tokens.output,
+            reasoning: tokens.reasoning,
+            cacheRead: tokens.cacheRead,
+            cacheWrite: tokens.cacheWrite,
+            tools,
+            textParts,
+          })
+          if (seenKeys.has(mirrorKey)) continue
+
+          seenKeys.add(mirrorKey)
           seenKeys.add(dedupKey)
 
           const model = data.modelID ?? 'unknown'
@@ -317,18 +402,69 @@ async function discoverFromDb(dbPath: string): Promise<SessionSource[]> {
 
   try {
     const rows = db.query<SessionRow>(
-      'SELECT id, CAST(directory AS BLOB) AS directory, CAST(title AS BLOB) AS title, time_created FROM session WHERE time_archived IS NULL AND parent_id IS NULL ORDER BY time_created DESC',
+      'SELECT id, parent_id, CAST(directory AS BLOB) AS directory, CAST(title AS BLOB) AS title, time_created FROM session WHERE time_archived IS NULL ORDER BY time_created DESC',
     )
 
-    return rows.map((row) => {
-      const dir = blobToText(row.directory)
-      const title = blobToText(row.title)
+    const byId = new Map<string, SessionRow>()
+    for (const row of rows) byId.set(row.id, row)
+
+    const rootById = new Map<string, string>()
+    const getRootId = (id: string): string => {
+      const cached = rootById.get(id)
+      if (cached) return cached
+
+      let current = id
+      const visited = new Set<string>()
+      while (true) {
+        const row = byId.get(current)
+        if (!row || !row.parent_id || visited.has(current)) {
+          const root = row ? current : id
+          rootById.set(id, root)
+          return root
+        }
+        visited.add(current)
+        current = row.parent_id
+      }
+    }
+
+    const depthById = new Map<string, number>()
+    const getDepth = (id: string): number => {
+      const cached = depthById.get(id)
+      if (cached !== undefined) return cached
+
+      let depth = 0
+      let current: string | null = id
+      const visited = new Set<string>()
+      while (current && !visited.has(current)) {
+        visited.add(current)
+        const row = byId.get(current)
+        if (!row || !row.parent_id) break
+        depth++
+        current = row.parent_id
+      }
+      depthById.set(id, depth)
+      return depth
+    }
+
+    const sessions = rows.map((row) => {
+      const rootId = getRootId(row.id)
+      const root = byId.get(rootId) ?? row
+      const rootDir = blobToText(root.directory)
+      const rootTitle = blobToText(root.title)
       return {
         path: `${dbPath}:${row.id}`,
-        project: dir ? sanitize(dir) : sanitize(title),
-        provider: 'opencode',
+        project: rootDir ? sanitize(rootDir) : sanitize(rootTitle),
+        provider: 'opencode' as const,
+        _depth: getDepth(row.id),
       }
     })
+
+    sessions.sort((a, b) => {
+      if (b._depth !== a._depth) return b._depth - a._depth
+      return 0
+    })
+
+    return sessions.map(({ _depth, ...source }) => source)
   } catch {
     return []
   } finally {
